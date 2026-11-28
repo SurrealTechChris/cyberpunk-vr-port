@@ -63,7 +63,9 @@ pub unsafe extern "C" fn cvr_xr_cycle_hands(input: *const CycleHandsIn) {
     // SAFETY: the caller's input.
     let Some(inp) = (unsafe { input.as_ref() }) else { return };
     let a = crate::actions::actions();
-    if a.action_set == 0 {
+    let eye_set = crate::eye_gaze::action_set();
+    if a.action_set == 0 && eye_set == 0 {
+        crate::eye_gaze::sample_openxr(crate::frame::SESSION.load(Ordering::Acquire), crate::frame::VIEW_SPACE.load(Ordering::Acquire), inp.display_time, false);
         return;
     }
     let session = crate::frame::SESSION.load(Ordering::Acquire);
@@ -73,10 +75,26 @@ pub unsafe extern "C" fn cvr_xr_cycle_hands(input: *const CycleHandsIn) {
     unsafe {
         let verbose = cvr_cpp_verbose_log() != 0;
         let log = verbose && HAND_LOG.fetch_add(1, Ordering::Relaxed) % 120 == 0;
-        let set = xr::ActionSet::from_raw(a.action_set);
-        let active = xr::ActiveActionSet { action_set: set, subaction_path: xr::Path::NULL };
-        let sync = xr::ActionsSyncInfo { ty: xr::StructureType::ACTIONS_SYNC_INFO, next: core::ptr::null(), count_active_action_sets: 1, active_action_sets: &active };
+        let mut active = [
+            xr::ActiveActionSet { action_set: xr::ActionSet::NULL, subaction_path: xr::Path::NULL },
+            xr::ActiveActionSet { action_set: xr::ActionSet::NULL, subaction_path: xr::Path::NULL },
+        ];
+        let mut set_count = 0usize;
+        if a.action_set != 0 {
+            active[set_count].action_set = xr::ActionSet::from_raw(a.action_set);
+            set_count += 1;
+        }
+        if eye_set != 0 {
+            active[set_count].action_set = xr::ActionSet::from_raw(eye_set);
+            set_count += 1;
+        }
+        // active array populated above
+        let sync = xr::ActionsSyncInfo { ty: xr::StructureType::ACTIONS_SYNC_INFO, next: core::ptr::null(), count_active_action_sets: set_count as u32, active_action_sets: active.as_ptr() };
         let sync_res = xrSyncActions(xr::Session::from_raw(session), &sync);
+        crate::eye_gaze::sample_openxr(session, view, inp.display_time, sync_res.into_raw() >= 0);
+        if a.action_set == 0 {
+            return;
+        }
         if sync_res.into_raw() >= 0 {
             cvr_haptics_tick();
         }

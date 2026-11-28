@@ -729,6 +729,7 @@ fn hidden_area_set_settings(s: crate::hidden_area::Settings) {
 /// `new (p) LiveControlsSubsystems{}` -- every member at its default -- with frame generation's and the VR overlay's
 /// current settings.
 extern "C" fn subsystems_seed(p: *mut c_void) {
+    crate::eye_gaze::seed_pending();
     let mut framegen = cvr_gpu::framegen_core::Settings::default();
     cvr_gpu::framegen_core::cvr_framegen_get_settings(&mut framegen);
     let mut overlay = cvr_body::vr_overlay::Settings::default();

@@ -1774,17 +1774,27 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         ui::set_tooltip(c"Contrast-adaptive sharpening for both eyes. 0 = off, 1 = full strength. Disabled automatically with game DLAA.", &[]);
     }
     ui::end_disabled();
-    if ui::collapsing_header(c"FIXED FOVEATED RENDERING", DEFAULT_OPEN) {
+    if ui::collapsing_header(c"FOVEATED RENDERING", DEFAULT_OPEN) {
         // SAFETY: the snapshot's foveated member is a cvr::foveated::Settings (28 bytes, 4-aligned).
         let foveated =
             unsafe { &mut *(st.foveated.as_mut_ptr() as *mut crate::foveated::Settings) };
         changed |= ui::combo_z(
             c"Peripheral quality",
             &mut foveated.mode,
-            b"Off\0Quality\0Balanced\0Performance\0Ultra Performance\0Extreme (25%%)\0\0",
+            b"Off\0Quality\0Balanced\0Performance\0\0",
         );
-        ui::tooltip(c"The center follows game DLSS/DLAA. The periphery uses 100 / 75 / 50 / 33 / 25 %% of the game's render resolution. With eye tracking the center follows your gaze.");
+        ui::tooltip(c"The center follows game DLSS/DLAA. Peripheral DLAA uses 100%% / 75%% / 50%% of the game's render resolution.");
         ui::begin_disabled(foveated.mode == 0);
+        let mut region_tracking = i32::from(crate::eye_gaze::get_settings().enabled != 0);
+        if ui::combo_z(
+            c"Region tracking",
+            &mut region_tracking,
+            b"Fixed\0Eye-tracked\0\0",
+        ) {
+            crate::eye_gaze::set_enabled(region_tracking != 0);
+            changed = true;
+        }
+        ui::tooltip(c"Fixed uses Center offset X/Y. Eye-tracked follows your gaze (OpenXR or Bigscreen Beyond) and falls back smoothly to Center offset X/Y when tracking is unavailable.");
         changed |= ui::slider_float(
             c"Center width",
             &mut foveated.width_percent,
@@ -1806,7 +1816,9 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         *foveated = crate::foveated::cvr_foveated_normalize(*foveated);
         let max_x = (100.0 - foveated.width_percent) * 0.5;
         let max_y = (100.0 - foveated.height_percent) * 0.5;
-        ui::begin_disabled(max_x == 0.0);
+        let gaze_status = crate::eye_gaze::get_status();
+        let gaze_driving = region_tracking != 0 && gaze_status.blend > 0.0;
+        ui::begin_disabled(max_x == 0.0 || gaze_driving);
         changed |= ui::slider_float(
             c"Center offset X",
             &mut foveated.offset_x_percent,
@@ -1814,10 +1826,9 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             max_x,
             c"%.1f %%",
         );
-        editing |= ui::is_item_active();
-        ui::tooltip(c"Percentage of eye-image width. Negative = left, positive = right.");
+        ui::tooltip(c"Percentage of eye-image width (- = left, + = right). Used in Fixed mode and as the fallback center when eye gaze is inactive.");
         ui::end_disabled();
-        ui::begin_disabled(max_y == 0.0);
+        ui::begin_disabled(max_y == 0.0 || gaze_driving);
         changed |= ui::slider_float(
             c"Center offset Y",
             &mut foveated.offset_y_percent,
@@ -1825,9 +1836,8 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             max_y,
             c"%.1f %%",
         );
-        editing |= ui::is_item_active();
         ui::tooltip(
-            c"Percentage of eye-image height. Negative = up, positive = down toward the hands.",
+            c"Percentage of eye-image height (- = up, + = down toward the hands). Used in Fixed mode and as the fallback center when eye gaze is inactive.",
         );
         ui::end_disabled();
         if !foveated_editing.is_null() {
@@ -1844,6 +1854,23 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
             c"%s",
             &[Arg::S(status.text.as_ptr() as *const core::ffi::c_char)],
         );
+        if foveated.mode != 0 && region_tracking != 0 {
+            let gaze_msg = match (gaze_status.state, gaze_status.source) {
+                (crate::eye_gaze::TrackingState::Active, crate::eye_gaze::GazeSource::OpenXr) => {
+                    c"Eye gaze: Active (OpenXR)"
+                }
+                (crate::eye_gaze::TrackingState::Active, crate::eye_gaze::GazeSource::Beyond) => {
+                    c"Eye gaze: Active (Beyond)"
+                }
+                (crate::eye_gaze::TrackingState::HoldingBlink, _) => c"Eye gaze: Holding blink",
+                (crate::eye_gaze::TrackingState::Unbound, _) => {
+                    c"Eye gaze: Unbound (check OpenXR bindings)"
+                }
+                (crate::eye_gaze::TrackingState::Inactive, _) => c"Eye gaze: Inactive",
+                _ => c"Eye gaze: Unavailable",
+            };
+            ui::text_disabled(gaze_msg, &[]);
+        }
         if foveated.mode != 0 && status.evaluations != 0 {
             ui::text(
                 c"DLSS GPU: native %.2f ms / foveated %.2f ms",

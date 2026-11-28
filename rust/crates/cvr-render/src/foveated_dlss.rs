@@ -785,6 +785,18 @@ fn dimension(v: f32) -> u32 {
     // std::max(32u, unsigned(std::lround(v)))
     ((v.round() as i32) as u32).max(32)
 }
+fn region_of(r: GpuRegion) -> Region {
+    Region {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+        input_w: r.input_w,
+        input_h: r.input_h,
+        source_x: r.source_x,
+        source_y: r.source_y,
+    }
+}
 fn gpu_region(r: Region) -> GpuRegion {
     GpuRegion {
         x: r.x,
@@ -817,11 +829,13 @@ unsafe fn create_state(
         settings, s.render_w, s.render_h, s.output_w, s.output_h,
     ));
     // Off, Quality, Balanced, Performance, Ultra Performance, Extreme.
-    let scales = [1.0f32, 1.0, 0.75, 0.5, 1.0 / 3.0, 0.25];
+    // Off, Quality, Balanced, Performance.
+    let scales = [1.0f32, 1.0, 0.75, 0.5];
+    let scale = scales[(settings.mode as usize).min(scales.len() - 1)];
     let mut peripheral = GpuRegion::default();
-    peripheral.width = dimension(s.render_w as f32 * scales[settings.mode as usize]);
+    peripheral.width = dimension(s.render_w as f32 * scale);
     peripheral.input_w = peripheral.width;
-    peripheral.height = dimension(s.render_h as f32 * scales[settings.mode as usize]);
+    peripheral.height = dimension(s.render_h as f32 * scale);
     peripheral.input_h = peripheral.height;
     let gpu = Gpu::default();
     let ok = gpu.initialize(&device, center, peripheral);
@@ -1099,7 +1113,7 @@ unsafe fn process(
                 || s.flags != flags
                 || s.quality != quality
                 || s.presets != config.presets
-                || !s.settings.same_reconstruction(&settings)
+                || !s.settings.same_allocation(&settings)
         }
     };
     if stale {
@@ -1120,42 +1134,48 @@ unsafe fn process(
     // SAFETY: under CORE's lock; the state's only user.
     let state = unsafe { state_ref.state() };
     // SAFETY: the game's parameter object.
+    state.settings = settings;
     let reset = state.first || unsafe { integer(params, c"Reset", 0) } != 0;
     // Eye-tracked foveation (crate::eye_gaze): the centre keeps its size and follows the gaze; the configured offset
     // becomes a calibration offset from the gaze point. Off, or without fresh gaze, this is the configured centre.
-    {
-        let mut placed = state.settings;
-        if let Some((gx, gy)) = crate::eye_gaze::eye_offset_percent(crate::eye_gaze::runtime_eye(stereo_eye, eye)) {
-            placed.offset_x_percent += gx;
-            placed.offset_y_percent += gy;
+    let (center_reset, saccade_reset) = {
+        let max_x = (100.0 - settings.width_percent) * 0.5;
+        let max_y = (100.0 - settings.height_percent) * 0.5;
+        let (ox, oy, _gaze_driving) = crate::eye_gaze::resolve_eye_offsets(
+            crate::eye_gaze::runtime_eye(stereo_eye, eye),
+            settings.offset_x_percent,
+            settings.offset_y_percent,
+            max_x,
+            max_y,
+        );
+        let mut placed = settings;
+        {
+            placed.offset_x_percent = ox;
+            placed.offset_y_percent = oy;
+            state.settings = placed;
         }
-        let moved = gpu_region(foveated::center_region(
+        let moved_region = foveated::center_region(
             placed, source.render_w, source.render_h, source.output_w, source.output_h,
-        ));
+        );
+        let moved = gpu_region(moved_region);
         let center = state.center.region;
-        let same_size = moved.input_w == center.input_w
-            && moved.input_h == center.input_h
-            && moved.width == center.width
-            && moved.height == center.height;
+        let (same_size, next_center_reset, saccade, shift) =
+            foveated::compute_crop_step(reset, region_of(center), moved_region);
         if same_size && moved != center {
-            let shift = if reset {
-                [0.0; 2]
-            } else {
-                [moved.source_x as f32 - center.source_x as f32, moved.source_y as f32 - center.source_y as f32]
-            };
             state.center.region = moved;
             state.gpu.move_center(moved, shift);
         } else if same_size {
             state.gpu.move_center(center, [0.0; 2]);
         }
-    }
+        (next_center_reset, saccade)
+    };
     // SAFETY: the recording list, the game's parameters and NGX's entry points.
     unsafe {
         let timer = timer(l, false);
         let mut result = evaluate_region(l, p, &source, state, index, false, reset);
         stamp(l, &timer, 1);
         if success(result) {
-            result = evaluate_region(l, p, &source, state, index, true, reset);
+            result = evaluate_region(l, p, &source, state, index, true, center_reset);
         }
         stamp(l, &timer, 2);
         // The VRS rings for this eye, drawn with the DLSS edge when the boundary is shown: the same centre as the VRS
@@ -1189,7 +1209,7 @@ unsafe fn process(
             finish_timer(l, timer, 4);
             state.first = false;
             state.evaluations += 1;
-            state.resets += reset as u64;
+            state.resets += (reset || saccade_reset) as u64;
             g.view_calls[eye] += 1;
             ACTIVE.fetch_add(1, SeqCst);
             g.native_reset[eye] = true;
@@ -1485,6 +1505,13 @@ fn publish(g: &Core) {
     let mut root = BTreeMap::new();
     root.insert("backend", Json::S("native".into()));
     root.insert("enabled", Json::Bool(enabled));
+    let gaze_settings = crate::eye_gaze::get_settings();
+    let gaze_status = crate::eye_gaze::get_status();
+    root.insert("eye_tracked", Json::Bool(gaze_settings.enabled != 0));
+    root.insert("eye_gaze_source", Json::S(gaze_status.source.as_str().into()));
+    root.insert("eye_gaze_state", Json::S(gaze_status.state.as_str().into()));
+    root.insert("eye_gaze_blend", Json::F(f64::from(gaze_status.blend)));
+    root.insert("eye_gaze_valid_samples", Json::U(gaze_status.valid_samples));
     let same = settings.same_reconstruction(&requested)
         && settings.show_boundary == requested.show_boundary;
     root.insert("pending_settings", Json::Bool(!same));

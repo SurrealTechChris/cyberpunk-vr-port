@@ -17,7 +17,8 @@ type OutMotion = Image!(2D, format = rg16f, sampled = false);
 
 /// b0, one scalar a field: HLSL's packing of float4 sourceRect; uint4 dimensions (prepared input w/h, original render
 /// w/h); uint4 bases (original colour and depth origins); uint2 motionBase; float2 pixelScale; uint4 flags (low-res
-/// motion, inverted depth, original output w/h); uint4 region (output x/y/w/h).
+/// motion, inverted depth, original output w/h); uint4 region (output x/y/w/h); float2 cropShift; uint ringFlags;
+/// float ringOuter; float4 ring; float4 rendered; float4 eyeFov; float4 vignette.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct Constants {
@@ -45,6 +46,26 @@ pub struct Constants {
     pub region_y: u32,
     pub region_w: u32,
     pub region_h: u32,
+    pub crop_shift_x: f32,
+    pub crop_shift_y: f32,
+    pub ring_flags: u32,
+    pub ring_outer: f32,
+    pub ring_x: f32,
+    pub ring_y: f32,
+    pub ring_rx: f32,
+    pub ring_ry: f32,
+    pub rendered_l: f32,
+    pub rendered_r: f32,
+    pub rendered_u: f32,
+    pub rendered_d: f32,
+    pub eye_fov_l: f32,
+    pub eye_fov_r: f32,
+    pub eye_fov_u: f32,
+    pub eye_fov_d: f32,
+    pub vignette_radius: f32,
+    pub vignette_fade: f32,
+    pub vignette_pad0: f32,
+    pub vignette_pad1: f32,
 }
 
 fn saturate(x: f32) -> f32 {
@@ -113,7 +134,13 @@ pub fn prepare(
     let mpos = vec2((p.x as f32 + 0.5) / k.render_w as f32, (p.y as f32 + 0.5) / k.render_h as f32) * scale;
     let m = UVec2::new(k.motion_base_x + mpos.x as u32, k.motion_base_y + mpos.y as u32);
     let motion: Vec4 = motion_t.fetch(IVec2::new(m.x as i32, m.y as i32));
-    unsafe { motion_out.write(at, vec2(motion.x, motion.y) * vec2(k.pixel_scale_x, k.pixel_scale_y)) };
+    unsafe {
+        motion_out.write(
+            at,
+            vec2(motion.x, motion.y) * vec2(k.pixel_scale_x, k.pixel_scale_y)
+                + vec2(k.crop_shift_x, k.crop_shift_y),
+        )
+    };
 }
 
 #[spirv(compute(threads(8, 8, 1)))]
@@ -145,6 +172,33 @@ pub fn composite(
     }
     if k.low_res_motion != 0 && edge.x >= 0.0 && edge.y >= 0.0 && edge.x.min(edge.y) < 3.0 {
         value = vec4(1.0, 0.0, 0.0, 1.0);
+    }
+    if k.low_res_motion != 0 && k.ring_flags != 0 && k.ring_rx > 0.0 && k.ring_ry > 0.0 {
+        let q = vec2(
+            (id.x as f32 + 0.5 - k.ring_x) / k.ring_rx,
+            (id.y as f32 + 0.5 - k.ring_y) / k.ring_ry,
+        );
+        let d = q.length();
+        let px = 3.0 / k.ring_rx.min(k.ring_ry);
+        if (d - 1.0).abs() < px {
+            value = vec4(1.0, 0.85, 0.0, 1.0);
+        } else if (k.ring_flags & 2) != 0 && (d - k.ring_outer).abs() < px {
+            value = vec4(0.0, 0.6, 1.0, 1.0);
+        }
+    }
+    if k.vignette_fade > 0.0 && k.vignette_radius > 0.0 {
+        let st = vec2((id.x as f32 + 0.5) / k.render_w as f32, (id.y as f32 + 0.5) / k.render_h as f32);
+        let tx = k.rendered_l + st.x * (k.rendered_r - k.rendered_l);
+        let ty = k.rendered_u - st.y * (k.rendered_u - k.rendered_d);
+        let nx = tx / if tx < 0.0 { -k.eye_fov_l } else { k.eye_fov_r };
+        let ny = ty / if ty > 0.0 { k.eye_fov_u } else { -k.eye_fov_d };
+        let d = vec2(nx, ny).length() / k.vignette_radius;
+        let mut f = saturate((d - (1.0 - k.vignette_fade)) / k.vignette_fade);
+        if nx.abs() > 1.0 || ny.abs() > 1.0 {
+            f = 1.0;
+        }
+        let fade = 1.0 - f * f * (3.0 - 2.0 * f);
+        value = vec4(value.x * fade, value.y * fade, value.z * fade, value.w);
     }
     unsafe { output.write(UVec2::new(id.x, id.y), value) };
 }
