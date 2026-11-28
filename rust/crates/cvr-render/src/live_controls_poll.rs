@@ -756,7 +756,10 @@ extern "C" fn subsystems_apply(which: i32, p: *const c_void) {
         match which {
             0 => cvr_settings::hud_layout::cvr_hud_layout_set_settings(s.hud_elements.as_ptr()),
             1 => cvr_gpu::framegen_core::cvr_framegen_set_settings(&s.framegen),
-            2 => crate::foveated::cvr_foveated_set_settings(s.foveated),
+            2 => {
+                crate::foveated::cvr_foveated_set_settings(s.foveated);
+                crate::eye_gaze::apply_pending();
+            }
             3 => crate::fixed_vrs::cvr_vrs_set_settings(s.vrs),
             4 => hidden_area_set_settings(s.hidden_area),
             5 => cvr_body::vr_overlay::cvr_vrui_set_settings(&s.overlay),
@@ -784,9 +787,16 @@ pub unsafe extern "C" fn cvr_cpp_settings_parse_subsystem(which: i32, line: *con
         match which {
             0 => cvr_settings::hud_layout::cvr_hud_layout_parse(line, s.hud_elements.as_mut_ptr()),
             1 => cvr_gpu::framegen_core::cvr_framegen_parse_setting(line, &mut s.framegen),
-            2 => crate::foveated::cvr_foveated_parse_setting(line, &mut s.foveated),
+            // Eye-tracked foveation's keys ride with foveated DLSS's (crate::eye_gaze).
+            2 => {
+                crate::foveated::cvr_foveated_parse_setting(line, &mut s.foveated)
+                    || crate::eye_gaze::parse_setting(line)
+            }
             3 => crate::vrs::cvr_vrs_parse_setting(line, &mut s.vrs),
-            4 => crate::hidden_area::cvr_hidden_area_parse_setting(line, &mut s.hidden_area),
+            4 => {
+                crate::hidden_area::cvr_hidden_area_parse_setting(line, &mut s.hidden_area)
+                    || crate::hidden_area_runtime::parse_fade(line)
+            }
             5 => cvr_body::vr_overlay::cvr_vrui_parse_setting(line, &mut s.overlay),
             _ => false,
         }

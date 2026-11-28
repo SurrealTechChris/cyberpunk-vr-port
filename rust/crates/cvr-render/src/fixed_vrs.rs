@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UINT, DXGI_SAMPLE_DESC};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
-use crate::vrs::{build_rates, eligible_pipeline, normalize, rate_count, Settings};
+use crate::vrs::{build_rates_foveated, eligible_pipeline, normalize, rate_count, Centers, Settings};
 
 const PIPELINE_KEY: GUID = GUID::from_values(0x5a4ac73c, 0x80da, 0x4983, [0xb5, 0x12, 0x1f, 0x54, 0xa9, 0xa0, 0xbe, 0x47]);
 /// RenderElements (game 2.5): the only node whose draws are scene draws.
@@ -54,6 +54,8 @@ struct State {
     expected_targets: u32,
     width: u32,
     height: u32,
+    /// Engine stereo: the target holds both eyes side by side; the map covers both halves.
+    side_by_side: bool,
     rate: D3D12_SHADING_RATE,
     combiners: [D3D12_SHADING_RATE_COMBINER; 2],
     image: *mut c_void,
@@ -63,6 +65,8 @@ struct State {
     recording_epoch: u64,
     map_width: u32,
     map_height: u32,
+    map_side_by_side: bool,
+    map_eye: i32,
     selected: Option<ID3D12Resource>,
     override_image: *mut c_void,
     rate_fn: Option<RateFn>,
@@ -78,6 +82,7 @@ impl Default for State {
             expected_targets: 0,
             width: 0,
             height: 0,
+            side_by_side: false,
             rate: D3D12_SHADING_RATE_1X1,
             combiners: PASSTHROUGH,
             image: core::ptr::null_mut(),
@@ -87,6 +92,8 @@ impl Default for State {
             recording_epoch: 0,
             map_width: 0,
             map_height: 0,
+            map_side_by_side: false,
+            map_eye: -1,
             selected: None,
             override_image: core::ptr::null_mut(),
             rate_fn: None,
@@ -95,10 +102,19 @@ impl Default for State {
     }
 }
 
-struct Map {
-    settings: Settings,
+/// What a map is built for: size, layout, ring centres and ring width (with the settings).
+#[derive(Clone, Copy, PartialEq)]
+struct Key {
     width: u32,
     height: u32,
+    side_by_side: bool,
+    centers: Centers,
+    ring_bits: u32,
+}
+
+struct Map {
+    settings: Settings,
+    key: Key,
     image: Option<ID3D12Resource>,
     upload: Option<ID3D12Resource>,
     allocator: Option<ID3D12CommandAllocator>,
@@ -119,8 +135,19 @@ struct Global {
     device: Option<ID3D12Device>,
     fence: Option<ID3D12Fence>,
     maps: Vec<Map>,
-    requests: Vec<(u32, u32)>,
+    requests: Vec<Key>,
+    /// The rings' centres this frame (eye tracking), per runtime eye.
+    gaze: Centers,
+    last_gaze: u64,
+    maps_built: u64,
+    /// Of those, rewritten in place (refill_map) rather than created.
+    maps_refilled: u64,
+    /// Maps built since `rate_window`, for the once-a-minute log line.
+    rate_built: u64,
+    rate_window: u64,
 }
+const GAZE_INTERVAL_MS: u64 = 100;
+const GAZE_HYSTERESIS: f32 = 3.0;
 // SAFETY: free-threaded D3D12 objects, used under the global mutex.
 unsafe impl Send for Global {}
 
@@ -139,7 +166,29 @@ fn with_global<R>(f: impl FnOnce(&mut Global) -> R) -> R {
         fence: None,
         maps: Vec::new(),
         requests: Vec::new(),
+        gaze: Centers::default(),
+        last_gaze: 0,
+        maps_built: 0,
+        maps_refilled: 0,
+        rate_built: 0,
+        rate_window: 0,
     }))
+}
+
+/// xr_vrs_ring changed: every list picks (or requests) a map for the new ring.
+pub fn rings_changed() {
+    REVISION.fetch_add(1, Ordering::Release);
+}
+
+/// The key a draw wants: side by side, both eyes' gaze centres; one eye per target, that eye's centre in both slots.
+fn wanted(g: &Global, w: u32, h: u32, side_by_side: bool, eye: usize) -> Key {
+    let centers = if side_by_side {
+        g.gaze
+    } else {
+        let e = crate::eye_gaze::runtime_eye(-1, eye);
+        Centers { x: [g.gaze.x[e]; 2], y: [g.gaze.y[e]; 2] }
+    };
+    Key { width: w, height: h, side_by_side, centers, ring_bits: crate::vrs::ring().to_bits() }
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -240,20 +289,99 @@ fn set_pipeline(s: &mut State, pso: *mut c_void) {
     s.expected_targets = if s.eligible { count } else { 0 };
 }
 
-fn create_map(g: &mut Global, map: &mut Map, queue: &ID3D12CommandQueue) -> bool {
+/// Rewrites a finished map's image with the rates for its (new) key, reusing its image, upload buffer, allocator and
+/// list: a 30 KB copy instead of two committed resources, an allocator and a list per gaze move -- creating them on the
+/// present thread four times a second showed as matching CPU and GPU spikes (2026-11-28 headset test). Only the
+/// least recently used map is recycled (seconds old at the gaze-update rate), so no frame in flight still reads it.
+fn refill_map(g: &mut Global, map: &mut Map, queue: &ID3D12CommandQueue) -> bool {
     let (tile, additional) = (g.status.tile_size, g.status.additional_rates);
-    let mut bytes = vec![0u8; rate_count(map.width, map.height, tile)];
+    let k = map.key;
+    let mut bytes = vec![0u8; rate_count(k.width, k.height, tile)];
     if bytes.is_empty() {
         return false;
     }
-    build_rates(map.settings, map.width, map.height, tile, additional, &mut bytes);
+    build_rates_foveated(map.settings, f32::from_bits(k.ring_bits), k.width, k.height, tile, additional, k.side_by_side, &k.centers, &mut bytes);
+    let (Some(device), Some(fence)) = (g.device.clone(), g.fence.clone()) else {
+        return false;
+    };
+    let (Some(image), Some(upload), Some(allocator), Some(list)) = (map.image.clone(), map.upload.clone(), map.allocator.clone(), map.list.clone())
+    else {
+        return false;
+    };
+    // SAFETY (whole body): the live device, queue and the map's own idle objects (its last upload has completed).
+    unsafe {
+        let d = image.GetDesc();
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut size = 0u64;
+        device.GetCopyableFootprints(&d, 0, 1, 0, Some(&mut fp), None, None, Some(&mut size));
+        let mut data = core::ptr::null_mut();
+        let no_read = D3D12_RANGE { Begin: 0, End: 0 };
+        if upload.Map(0, Some(&no_read), Some(&mut data)).is_err() || data.is_null() {
+            return false;
+        }
+        let row = d.Width as usize;
+        for y in 0..d.Height as usize {
+            let at = (data as *mut u8).add(fp.Offset as usize + y * fp.Footprint.RowPitch as usize);
+            core::ptr::copy_nonoverlapping(bytes.as_ptr().add(y * row), at, row);
+        }
+        upload.Unmap(0, None);
+        if allocator.Reset().is_err() || list.Reset(&allocator, None::<&ID3D12PipelineState>).is_err() {
+            return false;
+        }
+        let transition = |before, after| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: core::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: core::mem::transmute_copy(&image),
+                    Subresource: 0,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        };
+        list.ResourceBarrier(&[transition(D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: core::mem::transmute_copy(&upload),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: core::mem::transmute_copy(&image),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        list.ResourceBarrier(&[transition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE)]);
+        if list.Close().is_err() || !cvr_gpu::command_resources::keep(&list, &[image.as_raw(), upload.as_raw(), allocator.as_raw()]) {
+            return false;
+        }
+        let lists = [list.as_raw()];
+        let resources = cvr_gpu::command_resources::prepare(&lists);
+        queue.ExecuteCommandLists(&[Some(list.clone().into())]);
+        cvr_gpu::command_resources::submit(Some(queue), resources);
+        g.fence_value += 1;
+        map.completion = g.fence_value;
+        map.ready = false;
+        queue.Signal(&fence, map.completion).is_ok()
+    }
+}
+
+fn create_map(g: &mut Global, map: &mut Map, queue: &ID3D12CommandQueue) -> bool {
+    let (tile, additional) = (g.status.tile_size, g.status.additional_rates);
+    let k = map.key;
+    let mut bytes = vec![0u8; rate_count(k.width, k.height, tile)];
+    if bytes.is_empty() {
+        return false;
+    }
+    build_rates_foveated(map.settings, f32::from_bits(k.ring_bits), k.width, k.height, tile, additional, k.side_by_side, &k.centers, &mut bytes);
     let (Some(device), Some(fence)) = (g.device.clone(), g.fence.clone()) else {
         return false;
     };
     let d = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: map.width.div_ceil(tile) as u64,
-        Height: map.height.div_ceil(tile),
+        Width: k.width.div_ceil(tile) as u64,
+        Height: k.height.div_ceil(tile),
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: DXGI_FORMAT_R8_UINT,
@@ -361,13 +489,12 @@ fn create_map(g: &mut Global, map: &mut Map, queue: &ID3D12CommandQueue) -> bool
 pub fn get_settings() -> Settings {
     with_global(|g| g.requested)
 }
-/// SetSettings: the request applies a second after its last change; off applies at once. The rate map is laid out for
-/// one eye per target; engine stereo has both in one, so the setting is kept but stays off while it is on.
+/// SetSettings: the request applies a second after its last change; off applies at once. Engine stereo (both eyes
+/// side by side in one target) gets a side-by-side map with one centre per eye (eye-tracked foveation port).
 pub fn set_settings(s: Settings) {
     let s = normalize(s);
-    let stereo = attach().is_some_and(|t| (t.engine_stereo_enabled)());
     with_global(|g| {
-        let on = s.mode != 0 && !stereo;
+        let on = s.mode != 0;
         if ENABLED.load(Ordering::Relaxed) != on {
             RECORDING_EPOCH.fetch_add(1, Ordering::Release);
         }
@@ -437,18 +564,42 @@ pub fn invalidate(list: *mut c_void) {
 pub fn pipeline(list: *mut c_void, pso: *mut c_void) {
     edit(list, |s| set_pipeline(s, pso));
 }
-/// Viewports: `one` is the list's viewport when exactly one was set (else the scene size is unknown).
-pub fn viewports(list: *mut c_void, one: Option<&D3D12_VIEWPORT>) {
+/// Viewports: the scene size from the list's viewports. One eye per target: exactly one viewport at the origin.
+/// Engine stereo: each eye's pass draws into its half (one viewport at x 0 or x width), a single pass both halves (two
+/// viewports side by side); the target is then twice the viewport wide.
+pub fn viewports(list: *mut c_void, v: &[D3D12_VIEWPORT]) {
     edit(list, |s| {
         s.width = 0;
         s.height = 0;
-        let Some(v) = one else { return };
-        let size = |x: f32| (64.0..=16384.0).contains(&x) && (x as u32) as f32 == x;
-        if v.TopLeftX != 0.0 || v.TopLeftY != 0.0 || !size(v.Width) || !size(v.Height) {
+        s.side_by_side = false;
+        if v.is_empty() || v.len() > 2 {
             return;
         }
-        s.width = v.Width as u32;
-        s.height = v.Height as u32;
+        let whole = |x: f32| (x as u32) as f32 == x;
+        let size = |x: f32, max: f32| (64.0..=max).contains(&x) && whole(x);
+        if v.iter().any(|p| p.TopLeftY != 0.0 || !whole(p.TopLeftX) || !size(p.Width, 8192.0) || !size(p.Height, 16384.0)) {
+            return;
+        }
+        let stereo = attach().is_some_and(|t| (t.engine_stereo_enabled)());
+        if stereo {
+            let one = v.len() == 1 && (v[0].TopLeftX == 0.0 || v[0].TopLeftX == v[0].Width);
+            let two = v.len() == 2
+                && v[0].TopLeftX == 0.0
+                && v[1].TopLeftX == v[0].Width
+                && v[1].Width == v[0].Width
+                && v[1].Height == v[0].Height;
+            if one || two {
+                s.width = 2 * v[0].Width as u32;
+                s.height = v[0].Height as u32;
+                s.side_by_side = true;
+            }
+            return;
+        }
+        if v.len() != 1 || v[0].TopLeftX != 0.0 {
+            return;
+        }
+        s.width = v[0].Width as u32;
+        s.height = v[0].Height as u32;
     });
 }
 pub fn targets(list: *mut c_void, count: u32, depth: bool) {
@@ -495,26 +646,37 @@ pub unsafe fn prepare_draw(list: *mut c_void, node: u32, eye: i32, set_rate: Opt
     }
     ELIGIBLE_DRAWS[eye].fetch_add(1, Ordering::Relaxed);
     let version = REVISION.load(Ordering::Acquire);
-    if s.revision != version || s.map_width != s.width || s.map_height != s.height {
+    let eye_key = if s.side_by_side { -1 } else { eye as i32 };
+    if s.revision != version
+        || s.map_width != s.width
+        || s.map_height != s.height
+        || s.map_side_by_side != s.side_by_side
+        || s.map_eye != eye_key
+    {
         with_global(|g| {
-            s.selected = None;
+            // Keep the previous map until the one for the new gaze is ready: a frame of old rings beats a frame of none.
+            let previous = s.selected.take();
+            let same_shape = s.map_width == s.width && s.map_height == s.height && s.map_side_by_side == s.side_by_side && s.map_eye == eye_key;
             s.revision = version;
             s.map_width = s.width;
             s.map_height = s.height;
+            s.map_side_by_side = s.side_by_side;
+            s.map_eye = eye_key;
             if g.applied.mode != 0 && g.status.supported && !g.status.failed {
                 let applied = g.applied;
-                match g.maps.iter().position(|m| m.settings == applied && m.width == s.width && m.height == s.height) {
-                    Some(i) => {
-                        if g.maps[i].ready {
-                            s.selected = g.maps[i].image.clone();
-                            g.use_serial += 1;
-                            g.maps[i].last_used = g.use_serial;
-                        }
+                let want = wanted(g, s.width, s.height, s.side_by_side, eye);
+                match g.maps.iter().position(|m| m.settings == applied && m.key == want) {
+                    Some(i) if g.maps[i].ready => {
+                        s.selected = g.maps[i].image.clone();
+                        g.use_serial += 1;
+                        g.maps[i].last_used = g.use_serial;
                     }
-                    None => {
-                        let size = (s.width, s.height);
-                        if g.requests.len() < 8 && !g.requests.contains(&size) {
-                            g.requests.push(size);
+                    found => {
+                        if found.is_none() && g.requests.len() < 8 && !g.requests.contains(&want) {
+                            g.requests.push(want);
+                        }
+                        if same_shape {
+                            s.selected = previous;
                         }
                     }
                 }
@@ -615,6 +777,33 @@ pub fn tick(current: &ID3D12Device, queue: &ID3D12CommandQueue) {
             g.status.failed = true;
             return;
         }
+        if now.wrapping_sub(g.last_gaze) >= GAZE_INTERVAL_MS {
+            // Eye tracking: the rings follow the gaze, at most 10 times a second, in 2 % steps, and an eye's centre only
+            // moves once the gaze is 3 % away from it -- every new centre pair is a new map, and per-sample updates built
+            // thousands a minute (2026-11-28 headset test). Losing the gaze returns the rings to the fixed centre.
+            let mut next = g.gaze;
+            for eye in 0..2 {
+                match crate::eye_gaze::eye_offset_percent(eye) {
+                    Some((gx, gy)) => {
+                        let (qx, qy) = ((gx / 2.0).round() as i32 * 2, (gy / 2.0).round() as i32 * 2);
+                        let moved = ((qx - next.x[eye]) as f32).hypot((qy - next.y[eye]) as f32);
+                        if moved >= GAZE_HYSTERESIS {
+                            next.x[eye] = qx;
+                            next.y[eye] = qy;
+                        }
+                    }
+                    None => {
+                        next.x[eye] = 0;
+                        next.y[eye] = 0;
+                    }
+                }
+            }
+            if next != g.gaze {
+                g.gaze = next;
+                g.last_gaze = now;
+                REVISION.fetch_add(1, Ordering::Release);
+            }
+        }
         if !g.status.checked {
             g.device = Some(current.clone());
             g.status.checked = true;
@@ -662,25 +851,34 @@ pub fn tick(current: &ID3D12Device, queue: &ID3D12CommandQueue) {
                 if !map.ready {
                     REVISION.fetch_add(1, Ordering::Release);
                 }
+                // The upload buffer, allocator and list stay: refill_map reuses them for the next gaze position.
                 map.ready = true;
-                map.upload = None;
-                map.allocator = None;
-                map.list = None;
                 if map.settings == applied {
                     g.status.ready_maps += 1;
                 }
             }
         }
         g.maps.retain(|m| !(m.ready && m.settings != applied));
+        // Maps for gaze positions unused for a while go; the current and recent ones stay for quick returns.
+        while g.maps.len() > 24 {
+            let mut victim: Option<usize> = None;
+            for (i, m) in g.maps.iter().enumerate() {
+                if m.ready && victim.is_none_or(|v| m.last_used < g.maps[v].last_used) {
+                    victim = Some(i);
+                }
+            }
+            let Some(victim) = victim else { break };
+            g.maps.remove(victim);
+        }
         if applied.mode == 0 {
             return;
         }
         let pending = core::mem::take(&mut g.requests);
-        for (w, h) in pending {
-            if g.maps.iter().any(|m| m.width == w && m.height == h && m.settings == applied) {
+        for want in pending {
+            if g.maps.iter().any(|m| m.key == want && m.settings == applied) {
                 continue;
             }
-            if g.maps.len() >= 16 {
+            if g.maps.len() >= 24 {
                 let mut victim: Option<usize> = None;
                 for (i, m) in g.maps.iter().enumerate() {
                     if m.ready && victim.is_none_or(|v| m.last_used < g.maps[v].last_used) {
@@ -689,18 +887,36 @@ pub fn tick(current: &ID3D12Device, queue: &ID3D12CommandQueue) {
                 }
                 let Some(victim) = victim else { break };
                 // Recorded lists and submissions retain any in-flight image.
-                g.maps.remove(victim);
+                let mut old = g.maps.remove(victim);
+                if old.key.width == want.width && old.key.height == want.height && old.list.is_some() {
+                    // Same size: rewrite the least recently used map in place (no resource creation).
+                    g.use_serial += 1;
+                    old.settings = applied;
+                    old.key = want;
+                    old.last_used = g.use_serial;
+                    let refilled = refill_map(g, &mut old, queue);
+                    g.maps.push(old);
+                    if !refilled {
+                        g.status.failed = true;
+                        break;
+                    }
+                    g.maps_built += 1;
+                    g.rate_built += 1;
+                    g.maps_refilled += 1;
+                    log_rate(g, &want, now);
+                    continue;
+                }
             }
+            g.use_serial += 1;
             let mut map = Map {
                 settings: applied,
-                width: w,
-                height: h,
+                key: want,
                 image: None,
                 upload: None,
                 allocator: None,
                 list: None,
                 completion: 0,
-                last_used: 0,
+                last_used: g.use_serial,
                 ready: false,
             };
             let created = create_map(g, &mut map, queue);
@@ -709,8 +925,34 @@ pub fn tick(current: &ID3D12Device, queue: &ID3D12CommandQueue) {
                 g.status.failed = true;
                 break;
             }
+            g.maps_built += 1;
+            g.rate_built += 1;
+            log_rate(g, &want, now);
         }
     });
+}
+/// The first map and then once a minute: how many were built, how many rewritten in place.
+fn log_rate(g: &mut Global, want: &Key, now: u64) {
+    if g.maps_built != 1 && now.wrapping_sub(g.rate_window) < 60_000 {
+        return;
+    }
+    cvr_host::log::write(&format!(
+        "[vrs] rate map {} built ({} refilled in place; {} in the last minute, {} cached): {}x{} side_by_side={} centres L {:+}/{:+} R {:+}/{:+} % ring {:.0}\n",
+        g.maps_built,
+        g.maps_refilled,
+        g.rate_built,
+        g.maps.len(),
+        want.width,
+        want.height,
+        want.side_by_side,
+        want.centers.x[0],
+        want.centers.y[0],
+        want.centers.x[1],
+        want.centers.y[1],
+        f32::from_bits(want.ring_bits)
+    ));
+    g.rate_window = now;
+    g.rate_built = 0;
 }
 /// Shutdown: off; uploads already submitted stay retained until their fence completes.
 pub fn shutdown() {
@@ -766,8 +1008,9 @@ pub extern "C" fn cvr_vrs_pipeline(list: *mut c_void, pso: *mut c_void) {
 /// `v` points to `count` viewports (or is null).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cvr_vrs_viewports(list: *mut c_void, count: u32, v: *const D3D12_VIEWPORT) {
-    // SAFETY: the caller's viewport, when there is exactly one.
-    viewports(list, if count == 1 { unsafe { v.as_ref() } } else { None });
+    // SAFETY: the caller's viewports (one or two are used).
+    let slice = if v.is_null() || count == 0 || count > 2 { &[][..] } else { unsafe { core::slice::from_raw_parts(v, count as usize) } };
+    viewports(list, slice);
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn cvr_vrs_targets(list: *mut c_void, count: u32, depth: bool) {

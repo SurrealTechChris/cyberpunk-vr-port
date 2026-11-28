@@ -23,6 +23,85 @@ impl Default for Settings {
 }
 const _: () = assert!(core::mem::size_of::<Settings>() == 20);
 
+// ---- eye-tracked foveation (ported from ENZO69's issue #86 patch)
+//
+// The 2x2 ring's width (xr_vrs_ring, percent of the eye image past the 1x1 centre; beyond it 4x4 in mode 2) lives
+// beside Settings, which the C++ half lays out at a fixed 20 bytes.
+use core::sync::atomic::{AtomicU32, Ordering};
+pub const DEFAULT_RING: f32 = 12.0;
+static RING_BITS: AtomicU32 = AtomicU32::new(0x4140_0000); // 12.0
+pub fn ring() -> f32 {
+    f32::from_bits(RING_BITS.load(Ordering::Relaxed))
+}
+pub fn normalize_ring(r: f32) -> f32 {
+    if r.is_finite() { cpp_clamp(r, 0.0, 60.0) } else { DEFAULT_RING }
+}
+/// Sets the ring; true when it changed (the maps then need rebuilding).
+pub fn set_ring(r: f32) -> bool {
+    let bits = normalize_ring(r).to_bits();
+    RING_BITS.swap(bits, Ordering::Relaxed) != bits
+}
+
+/// Per-eye centre of the rings, percent offset from the eye image centre (+x right, +y down), quantized to whole
+/// percent. Eye 0 is the left half of a side-by-side (engine stereo) target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Centers {
+    pub x: [i32; 2],
+    pub y: [i32; 2],
+}
+
+/// The eye-tracked rate map: an elliptical 1x1 centre (width x height percent of the eye image) around each eye's
+/// centre (configured offset + gaze), a 2x2 ring `ring` percent further out, and with mode 2 (and the additional
+/// rates) 4x4 beyond. A tile is as fine as the finest ring it touches: its nearest point to the centre decides, so a
+/// coarse tile never reaches into a finer ring. `side_by_side`: the target holds both eyes, left half = eye 0.
+#[allow(clippy::too_many_arguments)]
+pub fn build_rates_foveated(
+    s: Settings,
+    ring: f32,
+    w: u32,
+    h: u32,
+    tile: u32,
+    additional: bool,
+    side_by_side: bool,
+    centers: &Centers,
+    out: &mut [u8],
+) {
+    let s = normalize(s);
+    let ring = normalize_ring(ring);
+    let columns = w.div_ceil(tile);
+    let rows = h.div_ceil(tile);
+    for r in out.iter_mut() {
+        *r = RATE_1X1;
+    }
+    if s.mode == 0 {
+        return;
+    }
+    let eye_w = if side_by_side { w / 2 } else { w } as f32;
+    let hf = h as f32;
+    let outer = 1.0 + ring * 2.0 / s.width.min(s.height).max(1.0);
+    for y in 0..rows {
+        for x in 0..columns {
+            let x0 = (x * tile) as f32;
+            let y0 = (y * tile) as f32;
+            let x1 = w.min((x + 1) * tile) as f32;
+            let y1 = h.min((y + 1) * tile) as f32;
+            let eye = if side_by_side && x0 >= eye_w { 1 } else { 0 };
+            let origin_x = if eye == 1 { eye_w } else { 0.0 };
+            let cx = origin_x + eye_w * (0.5 + (s.offset_x + centers.x[eye] as f32) / 100.0);
+            let cy = hf * (0.5 + (s.offset_y + centers.y[eye] as f32) / 100.0);
+            let rx = (eye_w * s.width / 200.0).max(1.0);
+            let ry = (hf * s.height / 200.0).max(1.0);
+            let nx = cx.clamp(x0, x1) - cx;
+            let ny = cy.clamp(y0, y1) - cy;
+            let d = ((nx / rx) * (nx / rx) + (ny / ry) * (ny / ry)).sqrt(); // 1 = edge of the 1x1 centre
+            if d <= 1.0 {
+                continue;
+            }
+            out[(y * columns + x) as usize] = if s.mode == 2 && additional && d > outer { RATE_4X4 } else { RATE_2X2 };
+        }
+    }
+}
+
 /// D3D12_SHADING_RATE_1X1, _2X2, _4X4.
 const RATE_1X1: u8 = 0;
 const RATE_2X2: u8 = 5;
@@ -47,6 +126,13 @@ pub fn normalize(mut s: Settings) -> Settings {
 pub unsafe fn parse_setting(line: *const c_char, s: &mut Settings) -> bool {
     // SAFETY: the caller's line; each field converted into its own type.
     unsafe {
+        let mut ring = 0f32;
+        if scan(line, c"xr_vrs_ring = %f", &[ptr(&mut ring)]) == 1 {
+            if set_ring(ring) {
+                crate::fixed_vrs::rings_changed();
+            }
+            return true;
+        }
         scan(line, c"xr_vrs = %d", &[ptr(&mut s.mode)]) == 1
             || scan(line, c"xr_vrs_width = %f", &[ptr(&mut s.width)]) == 1
             || scan(line, c"xr_vrs_height = %f", &[ptr(&mut s.height)]) == 1
@@ -59,8 +145,15 @@ pub unsafe fn parse_setting(line: *const c_char, s: &mut Settings) -> bool {
 pub fn settings_text(s: Settings) -> std::ffi::CString {
     let s = normalize(s);
     format(
-        c"xr_vrs=%d\nxr_vrs_width=%.2f\nxr_vrs_height=%.2f\nxr_vrs_offset_x=%.2f\nxr_vrs_offset_y=%.2f\n",
-        &[Arg::I(s.mode), Arg::F(s.width as f64), Arg::F(s.height as f64), Arg::F(s.offset_x as f64), Arg::F(s.offset_y as f64)],
+        c"xr_vrs=%d\nxr_vrs_width=%.2f\nxr_vrs_height=%.2f\nxr_vrs_offset_x=%.2f\nxr_vrs_offset_y=%.2f\nxr_vrs_ring=%.2f\n",
+        &[
+            Arg::I(s.mode),
+            Arg::F(s.width as f64),
+            Arg::F(s.height as f64),
+            Arg::F(s.offset_x as f64),
+            Arg::F(s.offset_y as f64),
+            Arg::F(ring() as f64),
+        ],
     )
 }
 
@@ -207,7 +300,23 @@ mod tests {
         assert_eq!((s.mode, s.width), (2, 80.0));
         assert_eq!(
             settings_text(Settings { mode: 1, width: 70.0, height: 65.0, offset_x: -5.0, offset_y: 2.5 }).to_str().unwrap(),
-            "xr_vrs=1\nxr_vrs_width=70.00\nxr_vrs_height=65.00\nxr_vrs_offset_x=-5.00\nxr_vrs_offset_y=2.50\n"
+            "xr_vrs=1\nxr_vrs_width=70.00\nxr_vrs_height=65.00\nxr_vrs_offset_x=-5.00\nxr_vrs_offset_y=2.50\nxr_vrs_ring=12.00\n"
         );
+    }
+
+    #[test]
+    fn foveated_map_follows_each_eye() {
+        let s = Settings { mode: 2, width: 30.0, height: 30.0, offset_x: 0.0, offset_y: 0.0 };
+        let (w, h, tile) = (512u32, 256u32, 16u32);
+        let mut map = vec![0u8; rate_count(w, h, tile)];
+        // left eye looking right (+20%), right eye centred
+        let c = Centers { x: [20, 0], y: [0, 0] };
+        build_rates_foveated(s, 12.0, w, h, tile, true, true, &c, &mut map);
+        let cols = w / tile;
+        let at = |px: u32, py: u32| map[((py / tile) * cols + px / tile) as usize];
+        assert_eq!(at(256 / 2 + 51, 128), RATE_1X1); // left eye's gaze point
+        assert_eq!(at(256 + 128, 128), RATE_1X1); // right eye's centre
+        assert_eq!(at(0, 0), RATE_4X4);
+        assert_eq!(at(256 + 255, 255), RATE_4X4);
     }
 }

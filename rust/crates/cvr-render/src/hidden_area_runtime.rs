@@ -284,6 +284,8 @@ fn scene_side(resource: usize, side: i32) -> i32 {
         .iter()
         .position(|s| s.load(Ordering::Relaxed) == resource)
     {
+        // A side-by-side scene depth holds both eyes whatever view is current.
+        Some(i) if SCENE_SIDES[i].load(Ordering::Relaxed) == SIDE_BY_SIDE => SIDE_BY_SIDE,
         Some(_) if side == 0 || side == 1 => side,
         Some(i) => SCENE_SIDES[i].load(Ordering::Relaxed),
         None => -2,
@@ -386,6 +388,81 @@ fn frustum(r: &Runtime, side: i32) -> Option<(Fov, Fov)> {
     // SAFETY: the attached C++ read.
     unsafe { (r.frustum)(side, &mut fov, &mut rendered) }.then_some((fov, rendered))
 }
+// ---- engine stereo: both eyes side by side in one 2W x H target (eye-tracked foveation port, 2026-11-28)
+
+/// The view index of a side-by-side scene depth: its rectangles are both eyes' masks, each in its own half.
+const SIDE_BY_SIDE: i32 = 2;
+#[cfg(feature = "rust-build")]
+extern "C" {
+    static CyberpunkVR_MainIsRightEye: i32;
+}
+/// The view (side) whose frustum is physical eye `eye` (0 left, 1 right): side 0 is MAIN, which is the right eye when
+/// the stereo assignment says so (hidden_area_table::frustum maps it the other way).
+fn side_of_eye(eye: usize) -> usize {
+    #[cfg(feature = "rust-build")]
+    // SAFETY: an export of the plugin, alive for the process.
+    let main_right = unsafe { core::ptr::read_volatile(&raw const CyberpunkVR_MainIsRightEye) } != 0;
+    #[cfg(not(feature = "rust-build"))]
+    let main_right = false;
+    if (eye == 1) == main_right { 0 } else { 1 }
+}
+/// Both eyes' rectangles in one side-by-side target: the left eye's as they are, the right eye's moved by `half`.
+pub fn side_by_side(left: &[Rect], right: &[Rect], half: u32) -> Vec<Rect> {
+    let dx = half as i32;
+    left.iter()
+        .copied()
+        .chain(right.iter().map(|r| Rect { left: r.left + dx, top: r.top, right: r.right + dx, bottom: r.bottom }))
+        .collect()
+}
+/// The side-by-side mask of a 2W x H target: each eye's own frustum and render window over its W x H half.
+fn rects_side_by_side(r: &Runtime, w: u32, h: u32) -> Option<Vec<Rect>> {
+    if w % 2 != 0 {
+        return None;
+    }
+    let half = w / 2;
+    let left = rects_for(r, side_of_eye(0), half, h)?;
+    let right = rects_for(r, side_of_eye(1), half, h)?;
+    Some(side_by_side(&left, &right, half))
+}
+static SBS_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// xr_hidden_area_fade: the share of the mask radius (percent, 0..40) over which foveated DLSS's composite darkens the
+/// picture to black at the mask's edge, so the cut reads as a soft lens edge. 0 = the hard edge. Beside Settings,
+/// which the C++ half lays out at a fixed 8 bytes.
+static FADE_BITS: AtomicU32 = AtomicU32::new(0x4120_0000); // 10.0
+pub fn fade_percent() -> f32 {
+    f32::from_bits(FADE_BITS.load(Ordering::Relaxed))
+}
+/// # Safety
+/// `line` is a C string.
+pub unsafe fn parse_fade(line: *const core::ffi::c_char) -> bool {
+    let mut v = 0f32;
+    if cvr_crt::scan(line, c"xr_hidden_area_fade = %f", &[cvr_crt::ptr(&mut v)]) == 1 {
+        let v = if v.is_finite() { cvr_crt::cpp_clamp(v, 0.0, 40.0) } else { 10.0 };
+        FADE_BITS.store(v.to_bits(), Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+pub fn fade_text() -> std::ffi::CString {
+    cvr_crt::format(c"xr_hidden_area_fade=%.1f\n", &[cvr_crt::Arg::F(fade_percent() as f64)])
+}
+/// The lens mask's fade for physical eye `eye` (0 left, 1 right): its FOV and rendered window (tangents), the radius
+/// (1 = the FOV's edge) and the fade share; None when the mask or the fade is off, or in menus.
+pub fn eye_vignette(eye: usize) -> Option<(Fov, Fov, f32, f32)> {
+    let r = runtime()?;
+    let fade = fade_percent() / 100.0;
+    if !enabled(r) || fade <= 0.0 || eye > 1 {
+        return None;
+    }
+    // SAFETY: the attached C++ read.
+    if unsafe { (r.menu_mode)() } {
+        return None;
+    }
+    let (fov, rendered) = frustum(r, side_of_eye(eye) as i32)?;
+    Some((fov, rendered, radius(r) / 100.0, fade))
+}
+
 fn rects_for(r: &Runtime, side: usize, w: u32, h: u32) -> Option<Arc<Vec<Rect>>> {
     let (fov, rendered) = frustum(r, side as i32)?;
     let radius = radius(r);
@@ -465,9 +542,11 @@ unsafe fn clear_hidden(
     clear: Option<ClearFn>,
     depth: f32,
 ) -> bool {
-    // Engine stereo puts both eyes in one target; the mask is laid out for one eye per target.
+    // Engine stereo puts both eyes in one target: only a scene depth the masked clear registered as side by side
+    // (SIDE_BY_SIDE) is reset there, with both eyes' rectangles.
     let Some(clear) = clear else { return false };
-    if !(0..=1).contains(&side) || !enabled(r) || (r.menu_mode)() || (r.engine_stereo)() {
+    let sbs = side == SIDE_BY_SIDE;
+    if !enabled(r) || (r.menu_mode)() || sbs != (r.engine_stereo)() || !(sbs || (0..=1).contains(&side)) {
         return false;
     }
     let raw = resource as *mut c_void;
@@ -482,9 +561,12 @@ unsafe fn clear_hidden(
     {
         return false;
     }
-    let Some(cover) =
-        rects_for(r, side as usize, d.Width as u32, d.Height).filter(|c| !c.is_empty())
-    else {
+    let cover: Option<Arc<Vec<Rect>>> = if sbs {
+        rects_side_by_side(r, d.Width as u32, d.Height).map(Arc::new)
+    } else {
+        rects_for(r, side as usize, d.Width as u32, d.Height)
+    };
+    let Some(cover) = cover.filter(|c| !c.is_empty()) else {
         return false;
     };
     let _internal = cvr_host::probe::Internal::new();
@@ -498,7 +580,7 @@ unsafe fn clear_hidden(
         } else {
             r.near_resets
         },
-        side as usize,
+        if sbs { 0 } else { side as usize },
     );
     true
 }
@@ -653,6 +735,49 @@ pub unsafe extern "C" fn cvr_hidden_area_after_depth_clear(
     });
     let aspect = (r.aspect)();
     let only = load(r.node);
+    // Engine stereo: the scene depth is 2W x H with each eye's W x H half in the eye's shape; whatever view is
+    // current, both halves get their eye's mask.
+    if on && (r.engine_stereo)() {
+        let half = t.width / 2;
+        let masked = rects == 0
+            && depth == 0.0
+            && scene_depth_format(t.format)
+            && t.width % 2 == 0
+            && half >= 256
+            && t.height >= 256
+            && (half as f32 / t.height as f32 - aspect).abs() <= 0.02 * aspect
+            && (only == 0 || only == node)
+            && !(r.menu_mode)();
+        let cover = if masked { rects_side_by_side(r, t.width, t.height).filter(|c| !c.is_empty()) } else { None };
+        if let Some(cover) = &cover {
+            let _internal = cvr_host::probe::Internal::new();
+            clear_rects(list, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dsv }, clear, 1.0, cover);
+            bump(r.masked, 0);
+            remember_scene(t.resource, SIDE_BY_SIDE);
+            let left = rects_for(r, side_of_eye(0), half, t.height).map_or(0, |c| c.len() as u32);
+            for eye in 0..2 {
+                LAST_RECTS[eye].store(if eye == 0 { left } else { cover.len() as u32 - left }, Ordering::Relaxed);
+                LAST_WIDTH[eye].store(half, Ordering::Relaxed);
+                LAST_HEIGHT[eye].store(t.height, Ordering::Relaxed);
+            }
+            if !SBS_LOGGED.swap(true, Ordering::Relaxed) {
+                cvr_host::log::write(&format!(
+                    "[hidden-area] engine stereo side-by-side mask: {}x{} target, {} rects (left {}), radius {:.0}%, hidden {:.1}% / {:.1}%\n",
+                    t.width,
+                    t.height,
+                    cover.len(),
+                    left,
+                    radius(r),
+                    f32::from_bits(LAST_HIDDEN[side_of_eye(0)].load(Ordering::Relaxed)),
+                    f32::from_bits(LAST_HIDDEN[side_of_eye(1)].load(Ordering::Relaxed))
+                ));
+            }
+        }
+        if log {
+            record(r, ClearRecord { node, side, width: t.width, height: t.height, format: t.format, flags: flags as u32, depth, count: 1, masked: cover.is_some() as u32 });
+        }
+        return;
+    }
     let mut masked = on
         && (0..=1).contains(&side)
         && rects == 0
@@ -975,10 +1100,21 @@ pub unsafe extern "C-unwind" fn cvr_ha_frustum(own: *const [f32; 4], window: *co
 
 #[cfg(test)]
 mod frustum_tests {
-    use super::eye_frustum;
+    use super::{eye_frustum, side_by_side, Rect};
 
     #[test]
-    fn eye_frustum_rules() {
+    fn side_by_side_moves_only_the_right_eye() {
+    let l = [Rect { left: 0, top: 0, right: 8, bottom: 8 }];
+    let r = [Rect { left: 0, top: 8, right: 16, bottom: 16 }, Rect { left: 992, top: 0, right: 1000, bottom: 8 }];
+    let s = side_by_side(&l, &r, 1000);
+    assert_eq!(s.len(), 3);
+    assert_eq!((s[0].left, s[0].right), (0, 8));
+    assert_eq!((s[1].left, s[1].top, s[1].right, s[1].bottom), (1000, 8, 1016, 16));
+    assert_eq!((s[2].left, s[2].right), (1992, 2000)); // still inside the 2000-wide target
+    assert!(s.iter().all(|x| x.left >= 0 && x.right <= 2000));
+}
+#[test]
+fn eye_frustum_rules() {
         let own = [-0.8f32, 0.7, 0.75, -0.8];
         let (fov, rendered) = eye_frustum(Some(own), None, 0.5, None, 90.0, 60.0).unwrap();
         assert_eq!((fov.left, fov.right), ((-0.8f32).tan(), 0.7f32.tan()));

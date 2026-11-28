@@ -30,6 +30,13 @@ cbuffer Constants : register(b0) {
     float2 pixelScale;
     uint4 flags; // low-res motion, inverted depth, original output width/height
     uint4 region; // output x/y/width/height
+    float2 cropShift; // centre crop move since the previous frame, in input pixels (eye-tracked foveation)
+    uint ringFlags;   // 1: draw the VRS 1x1 edge, 2: also the 2x2 -> 4x4 edge
+    float ringOuter;  // the 2x2 ring's outer edge, in units of the 1x1 ellipse
+    float4 ring;      // VRS ellipse centre x/y and radii x/y, output pixels
+    float4 rendered;  // lens-mask fade: this eye's rendered window, tangents left, right, up, down
+    float4 eyeFov;    // the eye's field of view, tangents left, right, up, down
+    float4 vignette;  // x: mask radius (1 = the FOV's edge), y: fade width as a share of it (0 = no fade)
 }
 [numthreads(8,8,1)] void Prepare(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= dimensions.xy)) return;
@@ -50,7 +57,8 @@ cbuffer Constants : register(b0) {
     DepthOut[id.xy] = depth;
     float2 mpos = (p+0.5) / dimensions.zw * (flags.x ? dimensions.zw : flags.zw);
     float2 motion = Motion.Load(int3(motionBase+uint2(mpos),0));
-    MotionOut[id.xy] = motion * pixelScale;
+    // DLSS history follows the crop's own pixels: when eye tracking moved the crop, previous = current + motion + shift.
+    MotionOut[id.xy] = motion * pixelScale + cropShift;
 }
 Texture2D<float4> Center : register(t3);
 Texture2D<float4> Peripheral : register(t4);
@@ -68,7 +76,24 @@ RWTexture2D<float4> Output : register(u3);
         float2 centerUV=(sourcePosition-sourceRect.xy)/sourceRect.zw;
         value=lerp(peripheral,Center.SampleLevel(LinearClamp,centerUV,0),blend);
     }
-    if(flags.x && all(edge>=0) && min(edge.x,edge.y)<3) value=float4(1,0,0,1);
+    if(flags.x && all(edge>=0) && min(edge.x,edge.y)<3) value=float4(1,0,0,1);         // red: DLSS full-quality edge
+    if(flags.x && ringFlags && ring.z>0 && ring.w>0) {
+        const float2 q=(float2(id.xy)+0.5-ring.xy)/ring.zw;
+        const float d=length(q), px=3.0/min(ring.z,ring.w);                               // ~3 px lines
+        if(abs(d-1)<px) value=float4(1,0.85,0,1);                                       // yellow: end of 1x1 shading
+        else if((ringFlags&2) && abs(d-ringOuter)<px) value=float4(0,0.6,1,1);          // blue: 2x2 -> 4x4
+    }
+    if(vignette.y>0 && vignette.x>0) {
+        // The lens mask's hard edge faded out: distance in the mask's own space (per-quadrant FOV-normalised
+        // tangents, 1 = the mask edge), darkening smoothly over the last `vignette.y` of the radius to black.
+        const float2 st=(float2(id.xy)+0.5)/float2(dimensions.zw);
+        const float tx=rendered.x+st.x*(rendered.y-rendered.x), ty=rendered.z-st.y*(rendered.z-rendered.w);
+        const float nx=tx/(tx<0 ? -eyeFov.x : eyeFov.y), ny=ty/(ty>0 ? eyeFov.z : -eyeFov.w);
+        const float d=length(float2(nx,ny))/vignette.x;
+        float f=saturate((d-(1-vignette.y))/vignette.y);
+        if(abs(nx)>1 || abs(ny)>1) f=1;
+        value.rgb*=1-f*f*(3-2*f);
+    }
     Output[id.xy]=value;
 }
 "#;
@@ -120,8 +145,35 @@ struct Constants {
     pixel_scale: [f32; 2],
     flags: [u32; 4],
     region: [u32; 4],
+    crop_shift: [f32; 2],
+    ring_flags: u32,
+    ring_outer: f32,
+    ring: [f32; 4],
+    rendered: [f32; 4],
+    eye_fov: [f32; 4],
+    vignette: [f32; 4],
 }
-const _: () = assert!(core::mem::size_of::<Constants>() == 96);
+const _: () = assert!(core::mem::size_of::<Constants>() == 176 && core::mem::offset_of!(Constants, vignette) == 160);
+
+/// The lens mask's fade for this eye (tangents left, right, up, down; radius 1 = the FOV's edge; fade = share of the
+/// radius it darkens over, 0 = off).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Vignette {
+    pub rendered: [f32; 4],
+    pub fov: [f32; 4],
+    pub radius: f32,
+    pub fade: f32,
+}
+
+/// The VRS rings drawn over the composite when the boundary is shown (output pixels of this eye).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct RingOverlay {
+    /// 1: 1x1 edge, 2: also the 2x2 -> 4x4 edge (0: none).
+    pub flags: u32,
+    /// Centre x, centre y, radius x, radius y.
+    pub ellipse: [f32; 4],
+    pub outer: f32,
+}
 
 fn view_format(f: DXGI_FORMAT) -> DXGI_FORMAT {
     match f {
@@ -242,6 +294,10 @@ struct State {
     stride: u32,
     center: Prepared,
     periphery: Prepared,
+    /// The centre crop's move since the previous frame (eye-tracked foveation), input pixels.
+    center_shift: [f32; 2],
+    rings: RingOverlay,
+    vignette: Vignette,
 }
 // SAFETY: free-threaded D3D12 objects under the mutex.
 unsafe impl Send for State {}
@@ -470,6 +526,8 @@ impl Gpu {
             pixel_scale: [src.motion_scale_x * r.input_w as f32 / motion_w, src.motion_scale_y * r.input_h as f32 / motion_h],
             flags: [src.low_motion as u32, src.inverted as u32, src.output_w, src.output_h],
             region: [0; 4],
+            crop_shift: if central { s.center_shift } else { [0.0; 2] },
+            ..Default::default()
         };
         // SAFETY (whole block): the recording list and live objects.
         unsafe {
@@ -518,6 +576,12 @@ impl Gpu {
             flags: [boundary as u32, 0, 0, 0],
             rect: [c.source_x as f32, c.source_y as f32, c.input_w as f32, c.input_h as f32],
             region: [c.x, c.y, c.width, c.height],
+            ring_flags: if boundary { s.rings.flags } else { 0 },
+            ring_outer: s.rings.outer,
+            ring: s.rings.ellipse,
+            rendered: s.vignette.rendered,
+            eye_fov: s.vignette.fov,
+            vignette: [s.vignette.radius, s.vignette.fade, 0.0, 0.0],
             ..Default::default()
         };
         // SAFETY (whole block): the recording list and live objects.
@@ -552,6 +616,22 @@ impl Gpu {
             }
         }
         true
+    }
+
+    /// Eye-tracked foveation: the centre crop moved to `region` (same size as before), `shift` the move in input
+    /// pixels since the previous frame (0 on a reset). The motion vectors of the next centre Prepare carry the shift.
+    pub fn move_center(&self, region: Region, shift: [f32; 2]) {
+        let mut s = self.lock();
+        s.center.region = region;
+        s.center_shift = shift;
+    }
+    /// The VRS rings the next composite draws with the boundary.
+    pub fn set_rings(&self, rings: RingOverlay) {
+        self.lock().rings = rings;
+    }
+    /// The lens-mask fade the next composite applies (fade 0: none).
+    pub fn set_vignette(&self, v: Vignette) {
+        self.lock().vignette = v;
     }
 
     /// The pass's region and resources (each one more reference, or null).

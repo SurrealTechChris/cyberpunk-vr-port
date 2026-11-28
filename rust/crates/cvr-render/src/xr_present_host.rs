@@ -82,6 +82,8 @@ unsafe extern "C" fn ticks(_: *mut c_void) {
     let (device, queue) = device_queue();
     let phase = cvr_xr::xr_trace::phase_start();
     let span = cvr_host::hitch::start();
+    // The newest eye-tracking sample, before the foveated centre is placed for this frame.
+    crate::eye_gaze::tick();
     crate::foveated_dlss::cvr_foveated_dlss_tick();
     // SAFETY: the game's device and queue (or null, which the tick checks).
     unsafe {

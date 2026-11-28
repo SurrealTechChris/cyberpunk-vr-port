@@ -816,7 +816,8 @@ unsafe fn create_state(
     let center = gpu_region(foveated::center_region(
         settings, s.render_w, s.render_h, s.output_w, s.output_h,
     ));
-    let scales = [1.0f32, 1.0, 0.75, 0.5];
+    // Off, Quality, Balanced, Performance, Ultra Performance, Extreme.
+    let scales = [1.0f32, 1.0, 0.75, 0.5, 1.0 / 3.0, 0.25];
     let mut peripheral = GpuRegion::default();
     peripheral.width = dimension(s.render_w as f32 * scales[settings.mode as usize]);
     peripheral.input_w = peripheral.width;
@@ -1120,6 +1121,34 @@ unsafe fn process(
     let state = unsafe { state_ref.state() };
     // SAFETY: the game's parameter object.
     let reset = state.first || unsafe { integer(params, c"Reset", 0) } != 0;
+    // Eye-tracked foveation (crate::eye_gaze): the centre keeps its size and follows the gaze; the configured offset
+    // becomes a calibration offset from the gaze point. Off, or without fresh gaze, this is the configured centre.
+    {
+        let mut placed = state.settings;
+        if let Some((gx, gy)) = crate::eye_gaze::eye_offset_percent(crate::eye_gaze::runtime_eye(stereo_eye, eye)) {
+            placed.offset_x_percent += gx;
+            placed.offset_y_percent += gy;
+        }
+        let moved = gpu_region(foveated::center_region(
+            placed, source.render_w, source.render_h, source.output_w, source.output_h,
+        ));
+        let center = state.center.region;
+        let same_size = moved.input_w == center.input_w
+            && moved.input_h == center.input_h
+            && moved.width == center.width
+            && moved.height == center.height;
+        if same_size && moved != center {
+            let shift = if reset {
+                [0.0; 2]
+            } else {
+                [moved.source_x as f32 - center.source_x as f32, moved.source_y as f32 - center.source_y as f32]
+            };
+            state.center.region = moved;
+            state.gpu.move_center(moved, shift);
+        } else if same_size {
+            state.gpu.move_center(center, [0.0; 2]);
+        }
+    }
     // SAFETY: the recording list, the game's parameters and NGX's entry points.
     unsafe {
         let timer = timer(l, false);
@@ -1129,6 +1158,32 @@ unsafe fn process(
             result = evaluate_region(l, p, &source, state, index, true, reset);
         }
         stamp(l, &timer, 2);
+        // The VRS rings for this eye, drawn with the DLSS edge when the boundary is shown: the same centre as the VRS
+        // map (configured offset + gaze), in this eye's output pixels.
+        let mut rings = cvr_gpu::foveated_gpu::RingOverlay::default();
+        if settings.show_boundary {
+            let v = crate::vrs::normalize(crate::fixed_vrs::get_settings());
+            if v.mode != 0 {
+                let (gx, gy) = crate::eye_gaze::eye_offset_percent(crate::eye_gaze::runtime_eye(stereo_eye, eye)).unwrap_or((0.0, 0.0));
+                let (gx, gy) = (gx.round(), gy.round());
+                let (ow, oh) = (source.output_w as f32, source.output_h as f32);
+                rings.flags = if v.mode == 2 { 3 } else { 1 };
+                rings.ellipse = [ow * (0.5 + (v.offset_x + gx) / 100.0), oh * (0.5 + (v.offset_y + gy) / 100.0), ow * v.width / 200.0, oh * v.height / 200.0];
+                rings.outer = 1.0 + crate::vrs::ring() * 2.0 / v.width.min(v.height).max(1.0);
+            }
+        }
+        state.gpu.set_rings(rings);
+        // The lens mask's soft edge (xr_hidden_area_fade) for this eye, applied in the composite.
+        let vignette = crate::hidden_area_runtime::eye_vignette(crate::eye_gaze::runtime_eye(stereo_eye, eye)).map_or(
+            cvr_gpu::foveated_gpu::Vignette::default(),
+            |(fov, rendered, radius, fade)| cvr_gpu::foveated_gpu::Vignette {
+                rendered: [rendered.left, rendered.right, rendered.up, rendered.down],
+                fov: [fov.left, fov.right, fov.up, fov.down],
+                radius,
+                fade,
+            },
+        );
+        state.gpu.set_vignette(vignette);
         if success(result) && state.gpu.composite(l, &source, settings.show_boundary) {
             stamp(l, &timer, 3);
             finish_timer(l, timer, 4);

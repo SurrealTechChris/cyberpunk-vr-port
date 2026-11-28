@@ -63,7 +63,8 @@ pub struct Region {
 
 /// Normalize: the mode 0..3, the centre 20..100% (non-finite: the defaults), its offset within the view.
 pub fn normalize(mut v: Settings) -> Settings {
-    v.mode = v.mode.clamp(0, 3);
+    // 4 Ultra Performance (33 %), 5 Extreme (25 %): the eye-tracked foveation port's peripheral modes (ini only).
+    v.mode = v.mode.clamp(0, 5);
     v.width_percent = if v.width_percent.is_finite() { cpp_clamp(v.width_percent, 20.0, 100.0) } else { DEFAULTS.width_percent };
     v.height_percent = if v.height_percent.is_finite() { cpp_clamp(v.height_percent, 20.0, 100.0) } else { DEFAULTS.height_percent };
     let (max_x, max_y) = ((100.0 - v.width_percent) * 0.5, (100.0 - v.height_percent) * 0.5);

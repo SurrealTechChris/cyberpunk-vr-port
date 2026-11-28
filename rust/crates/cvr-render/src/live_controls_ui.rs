@@ -132,9 +132,15 @@ mod table {
                         }
                     }
                 }
-                2 => crate::foveated::cvr_foveated_write_settings(file, at(s.foveated.as_ptr())),
+                2 => {
+                    crate::foveated::cvr_foveated_write_settings(file, at(s.foveated.as_ptr()));
+                    crate::eye_gaze::write_settings(file);
+                }
                 3 => crate::vrs::cvr_vrs_write_settings(file, at(s.vrs.as_ptr())),
-                4 => crate::hidden_area::cvr_hidden_area_write_settings(file, at(s.hiddenArea.as_ptr())),
+                4 => {
+                    crate::hidden_area::cvr_hidden_area_write_settings(file, at(s.hiddenArea.as_ptr()));
+                    cvr_crt::fputs_to(file, &crate::hidden_area_runtime::fade_text());
+                }
                 5 => cvr_body::vr_overlay::cvr_vrui_write_settings(file, s.overlay.as_ptr().cast()),
                 _ => {}
             }

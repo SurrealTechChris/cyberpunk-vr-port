@@ -1781,9 +1781,9 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         changed |= ui::combo_z(
             c"Peripheral quality",
             &mut foveated.mode,
-            b"Off\0Quality\0Balanced\0Performance\0\0",
+            b"Off\0Quality\0Balanced\0Performance\0Ultra Performance\0Extreme (25%%)\0\0",
         );
-        ui::tooltip(c"The center follows game DLSS/DLAA. Peripheral DLAA uses 100%% / 75%% / 50%% of the game's render resolution.");
+        ui::tooltip(c"The center follows game DLSS/DLAA. The periphery uses 100 / 75 / 50 / 33 / 25 %% of the game's render resolution. With eye tracking the center follows your gaze.");
         ui::begin_disabled(foveated.mode == 0);
         changed |= ui::slider_float(
             c"Center width",
@@ -1894,7 +1894,7 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
                 ui::text_disabled(c"Preparing", &[]);
             } else {
                 ui::text_disabled(
-                    c"%s | %u px tiles",
+                    c"%s | %u px tiles | VRS draws %.0f of %.0f scene draws",
                     &[
                         Arg::S(if v.mode == 2 && s.additional_rates {
                             c"4 x 4".as_ptr()
@@ -1902,6 +1902,8 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
                             c"2 x 2".as_ptr()
                         }),
                         Arg::U(s.tile_size as u64),
+                        Arg::F((s.draws[0] + s.draws[1]) as f64),
+                        Arg::F((s.scene_draws[0] + s.scene_draws[1]) as f64),
                     ],
                 );
             }
