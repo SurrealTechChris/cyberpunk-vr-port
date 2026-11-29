@@ -124,7 +124,7 @@ Each hand is independent: hold the wheel with one and keep a gun in the other.
   Generation and ANR FG, with adaptive pacing and a performance overlay.
 - **Upscalers per eye** — DLSS, DLAA, FSR 2 / 3 / 4 and XeSS, each eye with its own history; ray tracing works in
   both eyes. Experimental DLSS 5 Neural Rendering.
-- **GPU savers** — fixed foveated DLSS, peripheral VRS, shared sun shadows
+- **GPU savers** — fixed or eye-tracked foveated DLSS, peripheral VRS, shared sun shadows
 - **Everything in stereo** — braindances, surveillance cameras, turrets, the Basilisk, sniper nests, third-person and
   external vehicle cameras.
 

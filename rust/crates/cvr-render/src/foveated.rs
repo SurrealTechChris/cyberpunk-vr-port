@@ -36,6 +36,12 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    /// SameAllocation: the mode and centre size (what needs a D3D12 / NGX rebuild).
+    pub fn same_allocation(&self, o: &Settings) -> bool {
+        self.mode == o.mode
+            && self.width_percent == o.width_percent
+            && self.height_percent == o.height_percent
+    }
     /// SameReconstruction: everything that needs a rebuild (not the boundary overlay).
     pub fn same_reconstruction(&self, o: &Settings) -> bool {
         self.mode == o.mode
@@ -64,7 +70,7 @@ pub struct Region {
 /// Normalize: the mode 0..3, the centre 20..100% (non-finite: the defaults), its offset within the view.
 pub fn normalize(mut v: Settings) -> Settings {
     // 4 Ultra Performance (33 %), 5 Extreme (25 %): the eye-tracked foveation port's peripheral modes (ini only).
-    v.mode = v.mode.clamp(0, 5);
+    v.mode = v.mode.clamp(0, 3);
     v.width_percent = if v.width_percent.is_finite() { cpp_clamp(v.width_percent, 20.0, 100.0) } else { DEFAULTS.width_percent };
     v.height_percent = if v.height_percent.is_finite() { cpp_clamp(v.height_percent, 20.0, 100.0) } else { DEFAULTS.height_percent };
     let (max_x, max_y) = ((100.0 - v.width_percent) * 0.5, (100.0 - v.height_percent) * 0.5);
@@ -93,10 +99,14 @@ impl SettingsDelay {
     /// never waits for a pending rebuild.
     pub fn request(&mut self, value: Settings, now: u64) {
         let value = normalize(value);
-        if !value.same_reconstruction(&self.requested) {
+        if !value.same_allocation(&self.requested) {
             self.apply_after = now + 1000;
         }
         self.requested = value;
+        if value.same_allocation(&self.applied) && !self.editing {
+            self.applied.offset_x_percent = value.offset_x_percent;
+            self.applied.offset_y_percent = value.offset_y_percent;
+        }
         self.applied.show_boundary = value.show_boundary;
         if !enabled(value) {
             self.applied = value;
@@ -295,6 +305,26 @@ pub unsafe extern "C" fn cvr_foveated_delay_update(d: *mut SettingsDelay, now: u
     }
 }
 
+/// Computes `(same_size, center_reset, saccade, shift)` for a crop step from `prev` to `moved`.
+/// A same-size shift exceeding 60% of the center input width or height triggers a central-only history reset
+/// (`saccade = true` when `reset` is false) and clears `shift` to `[0.0, 0.0]`.
+pub fn compute_crop_step(reset: bool, prev: Region, moved: Region) -> (bool, bool, bool, [f32; 2]) {
+    let same_size = moved.input_w == prev.input_w
+        && moved.input_h == prev.input_h
+        && moved.width == prev.width
+        && moved.height == prev.height;
+    if !same_size || moved == prev {
+        return (same_size, reset, false, [0.0; 2]);
+    }
+    let dx = moved.source_x as f32 - prev.source_x as f32;
+    let dy = moved.source_y as f32 - prev.source_y as f32;
+    let saccade = !reset
+        && (dx.abs() > moved.input_w as f32 * 0.60 || dy.abs() > moved.input_h as f32 * 0.60);
+    let center_reset = reset || saccade;
+    let shift = if center_reset { [0.0; 2] } else { [dx, dy] };
+    (true, center_reset, saccade, shift)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +361,58 @@ mod tests {
             assert!(parse_setting(c"xr_foveated_edges = 10".as_ptr(), &mut v));
         }
         assert_eq!((v.width_percent, v.height_percent), (50.0, 80.0));
+    }
+
+    #[test]
+    fn same_allocation_updates_offsets_immediately() {
+        let mut d = SettingsDelay::NEW;
+        let mut s = DEFAULTS;
+        s.mode = 2;
+        d.request(s, 0);
+        d.update(1000);
+        assert_eq!(d.applied.mode, 2);
+
+        s.offset_x_percent = 7.5;
+        s.offset_y_percent = -3.0;
+        d.request(s, 1050);
+        assert_eq!(d.applied.offset_x_percent, 7.5);
+        assert_eq!(d.applied.offset_y_percent, -3.0);
+
+        s.mode = 5;
+        assert_eq!(normalize(s).mode, 3);
+    }
+
+    #[test]
+    fn compute_crop_step_handles_stationary_pursuit_saccade_and_explicit_reset() {
+        let region = |source_x: u32, source_y: u32| Region {
+            x: source_x * 2,
+            y: source_y * 2,
+            width: 1200,
+            height: 1200,
+            input_w: 600,
+            input_h: 600,
+            source_x,
+            source_y,
+        };
+        let prev = region(100, 120);
+
+        // 1. Stationary crop
+        assert_eq!(compute_crop_step(false, prev, prev), (true, false, false, [0.0, 0.0]));
+
+        // 2. Smooth pursuit (dx = 12, dy = -8 on 600x600 input) -> central shift, no reset
+        let pursuit = region(112, 112);
+        assert_eq!(compute_crop_step(false, prev, pursuit), (true, false, false, [12.0, -8.0]));
+
+        // 3. Exact 60% boundary (dx = 360 == 60% of 600) stays smooth; >60% (dx = 380) triggers central reset
+        assert_eq!(compute_crop_step(false, prev, region(460, 120)), (true, false, false, [360.0, 0.0]));
+        let saccade = region(480, 120);
+        assert_eq!(compute_crop_step(false, prev, saccade), (true, true, true, [0.0, 0.0]));
+
+        // 4. Explicit reset=true on small move -> central reset, zero shift, saccade=false (no double-count)
+        assert_eq!(compute_crop_step(true, prev, pursuit), (true, true, false, [0.0, 0.0]));
+
+        // 5. Different size -> same_size=false, zero shift
+        let resized = Region { input_w: 500, ..pursuit };
+        assert_eq!(compute_crop_step(false, prev, resized), (false, false, false, [0.0, 0.0]));
     }
 }

@@ -198,6 +198,8 @@ pub unsafe extern "C" fn cvr_xr_create_actions(instance: u64, input_actions: boo
             log!("OpenXRManager[Input]: suggest bindings {} -> {} (count={})\n", profile.to_str().unwrap_or(""), r.into_raw(), v.len());
         };
 
+        crate::eye_gaze::create_actions(instance);
+
         let pose = out.hand_pose;
         if !input_actions {
             // Pose-only: the grip-pose pair, for every profile.

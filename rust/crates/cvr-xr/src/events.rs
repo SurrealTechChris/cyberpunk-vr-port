@@ -209,11 +209,13 @@ pub unsafe extern "C" fn cvr_xr_poll_events(instance: u64, session: u64) {
                 } else if current == xr::SessionState::STOPPING {
                     // the controllers stop buzzing with the session (main's 0.2.4)
                     cvr_haptics_clear();
+                    crate::eye_gaze::on_session_stopped();
                     cvr_xr_end_session(session);
                 } else if current == xr::SessionState::EXITING || current == xr::SessionState::LOSS_PENDING {
                     SHARED.stop_frame_thread.store(true, Ordering::Relaxed);
                 }
             } else if event.ty == xr::StructureType::EVENT_DATA_INTERACTION_PROFILE_CHANGED {
+                crate::eye_gaze::on_interaction_profile_changed();
                 // A successful binding suggestion is not proof the runtime selected that profile: the actual per-hand
                 // profile reported for input reports (main's 0.2.4).
                 if session != 0 {

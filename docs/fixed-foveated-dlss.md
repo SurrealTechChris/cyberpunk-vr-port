@@ -1,14 +1,20 @@
-# Fixed Foveated DLSS
+# Fixed and Eye-Tracked Foveated DLSS
 
-General > Fixed Foveated Rendering uses the port's own D3D12/NGX implementation.
+General > Foveated Rendering uses the port's own D3D12/NGX implementation.
 The center inherits the game's DLSS/DLAA quality and render-preset hints. Only
 peripheral quality is selected in the overlay. The game's render resolution,
 graphics settings and DLSS configuration are not changed.
 
 This reduces DLSS reconstruction work, not geometry, raster shading or ray
 tracing work. It is not VRS. NVIDIA RTX and active game DLSS Super Resolution
-or DLAA are required. No eye tracker, external DLL, proxy or OpenXR layer is
-needed. Ray Reconstruction uses a separate NGX feature and is not implemented.
+or DLAA are required. Both **Fixed** (default) and optional **Eye-tracked**
+region tracking (`XR_EXT_eye_gaze_interaction` via OpenXR, with automatic
+fallback to Bigscreen Beyond's `EyeTrackingMemmapData` shared memory when
+OpenXR gaze is unavailable or unbound) are supported with no external proxy DLL
+or third-party OpenXR layer required; when eye tracking is unavailable,
+unbound, or loses tracking, the center automatically falls back to the
+configured center offsets. Ray Reconstruction uses a separate NGX feature and
+is not implemented.
 
 ## Controls
 
@@ -24,17 +30,27 @@ setting. For example, with game DLSS Balanced, the center remains Balanced in
 all three profiles. Peripheral output is reconstructed at the smaller
 resolution and spatially scaled to the eye image.
 
+`Region tracking` selects `Fixed` (default) or `Eye-tracked`. In `Eye-tracked`
+mode, the port reads OpenXR `XR_EXT_eye_gaze_interaction` (falling back to
+Bigscreen Beyond's `EyeTrackingMemmapData` when OpenXR gaze is unavailable or
+unbound) and steers each eye's central crop dynamically, holding for a 350 ms
+blink window before decaying exponentially back to `Center offset X/Y` on
+extended tracking loss.
+
 `Center width` and `Center height` independently set 20..100% of each eye image,
 with defaults of 70% width and 65% height. `Center offset X/Y` shifts the region in percentages
-of the eye image; zero is centered, positive X moves right, and positive Y
-moves down toward the hands. Travel is limited by the selected region size so
-the entire region remains in bounds. X defaults to 0%, Y to -10%.
+of the eye image (and serves as the fallback position in eye-tracked mode); zero
+is centered, positive X moves right, and positive Y moves down toward the
+hands. Travel is limited by the selected region size so the entire region
+remains in bounds. X defaults to 0%, Y to -10%.
 
-Reconstruction changes apply once, one second after editing stops. Holding a
-slider still or using numeric entry keeps the previous region active until
-release, followed by the full one-second delay. Rapid INI changes are also
-debounced. Closing the panel ends the hold. Off and the boundary toggle remain
-immediate; they do not require rebuilding private DLSS features.
+Peripheral quality (`mode`) and `Center width` / `Center height` changes apply
+once, one second after editing stops. Holding a slider still or using numeric
+entry keeps the previous region active until release, followed by the full
+one-second delay. Rapid INI changes to those allocation settings are also
+debounced. Closing the panel ends the hold. `Off`, `Show region boundary`,
+`Region tracking`, and same-size `Center offset X/Y` changes apply immediately
+with zero NGX rebuilds.
 
 A 4% feather blends the two results. `Show region
 boundary` enables a diagnostic border. At 100% on both axes, the private center
@@ -48,6 +64,9 @@ Settings in `vrport.ini`:
 - `xr_foveated_boundary=0`: diagnostic border.
 - `xr_foveated_offset_x=0.00`: horizontal center displacement in percent.
 - `xr_foveated_offset_y=-10.00`: vertical center displacement in percent, positive down.
+- `xr_eye_tracked_foveation=0`: region tracking (`Fixed` = 0, `Eye-tracked` = 1; `xr_foveated_eye_tracked` is also accepted on read).
+- `xr_eye_gaze_smoothing=0.50`: fixation smoothing (`0.00` = raw, `0.95` = very slow).
+- `xr_eye_gaze_deadzone=1.50`: fixation deadband / saccade tuning (`0.00..10.00`).
 
 The former `xr_foveated_edges` key migrates to `100 - 2*edges` on each axis.
 Explicit width/height keys take precedence regardless of INI line order.
@@ -55,9 +74,14 @@ Explicit width/height keys take precedence regardless of INI line order.
 ## Rendering
 
 Each eye has independent center and peripheral NGX features and temporal
-histories. Region or resolution changes rebuild these features. Ordinary head
-movement does not reset their histories. Disabling foveation resets the game's
-original DLSS history once before resuming normal full-frame processing.
+histories. Region dimension or peripheral resolution changes rebuild these
+features. Same-size `Center offset X/Y` updates and dynamic eye-gaze shifts
+reposition the crop without rebuilding NGX features, adding `+cropShift`
+central motion-vector compensation so DLSS history tracks the moving crop;
+shifts exceeding 60% of the center input width or height trigger a central-only
+history `Reset` guard instead of applying `+cropShift`. Ordinary head movement
+does not reset their histories. Disabling foveation resets the game's original
+DLSS history once before resuming normal full-frame processing.
 
 The center is cropped on the original input pixel grid. Color, depth and motion
 are packed into zero-origin private textures. Depth and motion use matching
@@ -83,16 +107,25 @@ or packaged. Its design was a research reference:
 Build the port normally. No separate backend build is required.
 
 ```powershell
+cargo test --offline --locked --manifest-path rust/Cargo.toml -p cvr-xr --lib -- eye_gaze
+cargo test --offline --locked --manifest-path rust/Cargo.toml -p cvr-render --lib -- foveated
+cargo test --offline --locked --manifest-path rust/Cargo.toml -p cvr-render --lib -- eye_gaze
+cargo test --offline --locked --manifest-path rust/Cargo.toml -p cvr-gpu --lib -- foveated_gpu
+```
+
+The Rust unit tests cover independent dimensions, bounds, invalid values,
+legacy migration, INI round-trip, OpenXR `XR_EXT_eye_gaze_interaction` and
+Bigscreen Beyond fallback state transitions, 350 ms blink hold and exponential
+post-blink decay, `compute_crop_step` `+cropShift` vs. `> 60%` large-saccade
+central resets, and the D3D12 WARP `Prepare` `+cropShift` GPU pass.
+
+The legacy C++ test suite can also be run against `tools/foveated_tests`:
+
+```powershell
 cmake -S tools/foveated_tests -B build/foveated-tests -A x64
 cmake --build build/foveated-tests --config Release
 ctest --test-dir build/foveated-tests -C Release --output-on-failure
 ```
-
-The settings test covers independent dimensions, bounds, invalid values,
-legacy migration and INI round-trip. The NGX test checks parameter restoration
-and game-preset inheritance through substituted handles. The WARP GPU test checks exact source-grid
-color samples, depth, local motion-vector scaling and composite pixels with the
-D3D12 debug layer enabled; warnings and errors fail the test.
 
 Launch into a save with `tools/quickboot_tests/launch_to_save.py`, then:
 
@@ -108,9 +141,7 @@ the original INI and pose. `--smoke --framegen` tests a region with frame
 generation enabled. GPU timings measure this DLSS path per evaluation, not
 total frame time or an equivalent FPS improvement.
 `--offset-y 15 --debounce` additionally checks a lowered region and rapid
-settings changes without intermediate DLSS rebuilds. The settings test uses a
-deterministic clock to cover stationary holds, the release delay, repeated INI
-polls, immediate Off, and image-edge clamping.
+settings changes without intermediate DLSS rebuilds.
 
 On 2026-09-30, the native preset-inheritance build (SHA-256
 `4c373e3f0812bf7a70191fb99d3054c9b7d92df4a377254fd32cb6cb90e7e11e`)

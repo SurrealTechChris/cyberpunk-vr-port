@@ -197,15 +197,30 @@ pub unsafe extern "C" fn cvr_xr_create_spaces(
         crate::frame::SESSION.store(session.into_raw(), core::sync::atomic::Ordering::Release);
         crate::frame::LOCAL_SPACE.store(out.local, core::sync::atomic::Ordering::Release);
         crate::frame::VIEW_SPACE.store(out.view, core::sync::atomic::Ordering::Release);
+        let eye_set = crate::eye_gaze::action_set();
+        let mut sets = [xr::ActionSet::NULL; 2];
+        let mut set_count = 0usize;
         if action_set != 0 {
-            let set = xr::ActionSet::from_raw(action_set);
+            sets[set_count] = xr::ActionSet::from_raw(action_set);
+            set_count += 1;
+        }
+        if eye_set != 0 {
+            sets[set_count] = xr::ActionSet::from_raw(eye_set);
+            set_count += 1;
+        }
+        if set_count > 0 {
             let attach = xr::SessionActionSetsAttachInfo {
                 ty: xr::StructureType::SESSION_ACTION_SETS_ATTACH_INFO,
                 next: core::ptr::null(),
-                count_action_sets: 1,
-                action_sets: &set,
+                count_action_sets: set_count as u32,
+                action_sets: sets.as_ptr(),
             };
-            xrAttachSessionActionSets(session, &attach);
+            let attach_res = xrAttachSessionActionSets(session, &attach);
+            if attach_res.into_raw() < 0 {
+                log!("OpenXRManager: xrAttachSessionActionSets failed (res={})\n", attach_res.into_raw());
+            }
+        }
+        if action_set != 0 {
             for i in 0..2 {
                 let path = xr::Path::from_raw(*hand_paths.add(i));
                 let space_of = |action: u64| {
@@ -226,6 +241,7 @@ pub unsafe extern "C" fn cvr_xr_create_spaces(
                 }
             }
         }
+        crate::eye_gaze::on_session_created(session.into_raw());
         *HAND_SPACES.lock().unwrap_or_else(|p| p.into_inner()) = (out.hands, out.hand_aims);
     }
     true
